@@ -59,11 +59,12 @@ export async function handleOnboardSubmit(request: Request, env: Env, ctx: Execu
   const username = typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
   const pin = typeof body.pin === "string" ? body.pin.trim() : "";
   const mode = body.mode ?? "token";
-  const retryKey = body.retryKey ?? generateHex(32);
+  const candidateRetryKey = body.retryKey ?? generateHex(32);
   if (!USERNAME.test(username) || !/^\d{8}$/.test(pin) || (mode !== "token" && mode !== "password") ||
-      typeof retryKey !== "string" || !/^[a-f0-9]{64}$/.test(retryKey)) {
+      typeof candidateRetryKey !== "string" || !/^[a-f0-9]{64}$/.test(candidateRetryKey)) {
     return jsonResponse({ error: "Invalid username, PIN, mode, or retry key." }, 400);
   }
+  const retryKey: string = candidateRetryKey;
   const password = typeof body.password === "string" ? body.password : "";
   const invalid = () => jsonResponse({ error: "Invalid or expired username/PIN." }, 403);
   function audit(event: string) {
