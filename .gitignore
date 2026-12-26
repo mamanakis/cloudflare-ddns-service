@@ -157,3 +157,4 @@ config.json
 
 # wrangler deploy file with injected domains from repo env vars
 wrangler.deploy.jsonc
+config.deploy.json

@@ -2,6 +2,7 @@ export interface Env {
   CF_API_TOKEN: string;
   CF_ZONE_ID?: string;
   KV: KVNamespace;
+  ONBOARD_DB: D1Database;
   ONBOARD_PREFIX?: string; // Defaults to "onboard-ddns." (domain-agnostic)
   ONBOARD_HOST?: string;   // Optional exact hostname override
 }
@@ -65,5 +66,6 @@ export interface CloudflareListResponse {
   result: CloudflareDnsRecord[];
   result_info?: {
     total_count?: number;
+    total_pages?: number;
   };
 }

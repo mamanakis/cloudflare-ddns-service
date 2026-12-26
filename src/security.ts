@@ -1,4 +1,4 @@
-import { UserRule, ServiceConfig, RateLimitState } from "./types";
+import type { UserRule, ServiceConfig, RateLimitState } from "./types";
 
 const DUMMY_HASH = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -102,9 +102,18 @@ export function extractCredentials(
 
 export async function authenticateUserByKey(
   creds: { username: string; secret: string },
-  kv: KVNamespace
+  kv: KVNamespace,
+  db?: D1Database,
 ): Promise<UserRule | null> {
-  const user = await kv.get<UserRule>(`user:${creds.username}`, "json");
+  const stored = await kv.get<Partial<UserRule>>(`user:${creds.username}`, "json");
+  const credential = typeof stored?.salt === "string" && typeof stored.secret_hash === "string"
+    ? { salt: stored.salt, secret_hash: stored.secret_hash }
+    : await db?.prepare("SELECT salt, secret_hash FROM onboarding WHERE username = ? AND secret_hash IS NOT NULL")
+      .bind(creds.username).first<Pick<UserRule, "salt" | "secret_hash">>();
+  const user: UserRule | null = credential ? {
+    id: creds.username, ...credential,
+    allowed_exact: stored?.allowed_exact ?? [], allowed_suffixes: stored?.allowed_suffixes ?? [],
+  } : null;
 
   if (!user) {
     const dummyComputed = await sha256Hex(`dummysalt${creds.secret}`);

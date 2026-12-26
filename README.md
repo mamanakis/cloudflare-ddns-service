@@ -1,168 +1,105 @@
 # cloudflare-ddns-service
 
-A zero-dependency, multi-tenant, dual-stack (`A` / `AAAA`) DynDNS2 Cloudflare Worker service with stealth KV PIN onboarding, multi-zone routing, logarithmic brute-force protection, and automatic stale DNS record pruning[cite: 1].
+A multi-tenant Cloudflare Worker for DynDNS2-style updates to `A` and `AAAA` records. Give each router a service credential and an exact hostname or approved suffix; keep the Cloudflare DNS API token on the Worker. The onboarding portal uses single-use PIN invitations. The Worker stays dependency-free at runtime and uses Cloudflare KV and D1 bindings.
 
-Built for locked-down router appliances that lack native Cloudflare API integration or custom scripting, as well as scriptable routers where storing a Cloudflare API token on the device is undesirable[cite: 1].
+## Project documentation
 
----
+Start with the [documentation index](docs/README.md) for the product vision, requirements, architecture, design decisions, verification, and operator runbooks. These source documents track the checkout; for an installed npm release, use the matching repository tag.
 
-## Supported Hardware & Client Ecosystems
+## Client update contract
 
-### 1. Locked-Down Appliances (No Native Cloudflare API or Scripting)
-These devices only support legacy HTTP GET DynDNS2 / Custom URL providers in their web UI and **cannot** call Cloudflare's JSON REST API (`PATCH`/`POST` with Bearer headers and Zone/Record ID lookups):
-- **TP-Link Omada SDN Gateways** (ER605, ER7206, ER8411 via Omada Controller or standalone Custom DDNS)
-- **Consumer & Prosumer Mesh Routers** (ASUSWRT standard UI, Netgear Orbi/Nighthawk, TP-Link Deco/Archer, Linksys Velop, Synology SRM)
-- **ISP Residential Gateways & 5G CPEs** (AT&T BGW, Verizon/Frontier routers, Zyxel, Cudy, Teltonika RUTX standard DDNS UI)
-- **Hardware Firewalls & Legacy Appliances** (SonicWall, WatchGuard, Cisco Meraki / RV Series, DrayTek Vigor, FortiGate GUI DDNS)
-- **NAS, NVR & IoT Appliances** (Synology DSM, QNAP QTS, TrueNAS, Hikvision/Dahua NVRs)
-
-### 2. Native / Scriptable Routers (Zero-Trust Token Offloading)
-While **newer Ubiquiti UniFi OS** releases include native Cloudflare support, **MikroTik RouterOS** can run custom `/tool fetch` scripts, and **OPNsense / pfSense / OpenWrt** have `ddclient` or `inadyn` packages, using this Worker still provides major security and operational advantages:
-- **No Cloudflare API Tokens on Edge Hardware:** Even a "scoped" Cloudflare API token can read/modify every DNS record inside a zone. With this Worker, a compromised branch router can only update its single assigned hostname (`gw-branch1.example.com`)[cite: 1].
-- **Automatic Stale IPv6 Pruning:** Native `ddclient` and UniFi `inadyn` implementations update `A` and `AAAA` records independently, leaving dead `AAAA` records in DNS if an ISP drops IPv6 prefix delegation. This Worker automatically deletes the stale record[cite: 1].
-- **Zero-Math MikroTik & Cron Updates:** Instead of maintaining multi-step JSON parsing scripts in RouterOS to look up Zone IDs and Record IDs, MikroTik only needs a single one-line `/tool fetch` GET request.
-
----
-
-## Key Features
-
-- **Dual-Stack State Reconciliation & Pruning:** Concurrently creates, updates, or deletes `A` and `AAAA` records. When a client explicitly sends an empty `ipv6=` or `ip=` parameter (e.g., ISP prefix drop), the stale record is automatically removed from Cloudflare DNS[cite: 1].
-- **Safe Passive Auto-Detection:** Calling `/nic/update?hostname=node.example.com` without IP parameters detects the client IP via `CF-Connecting-IP` and updates the corresponding `A` or `AAAA` record *without* pruning the opposite address family[cite: 1].
-- **Stealth Self-Service PIN Onboarding Portal:** Serves a credential registration UI on `onboard-ddns.<domain>` **only** while an active `invite:<username>` key exists in KV. When no invites exist, the portal returns an empty `404`[cite: 1].
-- **Constant-Time Keyed Auth & Logarithmic Rate-Limiting:** Stores per-user salted SHA-256 credentials under isolated `user:<username>` KV keys, uses `crypto.subtle.timingSafeEqual` with dummy hash burning to prevent timing enumeration, and locks out abusive IPs with configurable fixed or logarithmic backoff[cite: 1].
-- **Zero-Hardcoding GitOps Deployment:** Keep forked/cloned repositories 100% free of personal domain names by configuring a single `DDNS_ZONE_MAP` GitHub Repository Variable[cite: 1].
-
----
-
-## Quick Start (Forking / Cloning This Repository)
-
-You do **not** need to edit any tracked source files (`wrangler.jsonc`, `default-config.json`, or `.github/workflows/ci.yml`) to deploy this Worker to your own domains[cite: 1].
-
-### 1. Configure GitHub Secrets & Repository Variables
-
-In your GitHub repository, navigate to **Settings → Secrets and variables → Actions**:
-
-#### Secrets Tab (`Repository secrets`)
-| Secret Name | Required | Description |
-| :--- | :---: | :--- |
-| `CF_ACCOUNT_ID` | **Yes** | Your 32-character Cloudflare Account ID[cite: 1]. |
-| `CF_API_TOKEN_DEPLOY` | **Yes** | Cloudflare API token used by GitHub Actions / Wrangler to deploy the Worker, manage KV, and bind Custom Domains (`Workers Scripts:Edit`, `Workers KV Storage:Edit`, `Zone DNS:Edit`, `Workers Routes:Edit`)[cite: 1]. |
-| `CF_API_TOKEN` | **Yes** | Least-privilege runtime API token injected into the Worker as a secret (`Zone → DNS → Edit` scoped to your DDNS zones)[cite: 1]. |
-| `NPM_TOKEN` | Optional | NPM automation token (only needed if publishing releases via `publish-npm.yml`)[cite: 1]. |
-
-#### Variables Tab (`Repository variables`)
-| Variable Name | Example Value | Description |
-| :--- | :--- | :--- |
-| `DDNS_ZONE_MAP` | `{"example.net":"0000...0001","example.com":"0000...0002"}` | JSON object mapping each root domain to its 32-character Cloudflare Zone ID. **The first key in this map is used as the primary domain for CI live smoke tests**[cite: 1]. |
-
-When pushed to `main`, `.github/workflows/ci.yml` automatically:
-1. Runs TypeScript typechecking and the `workerd` integration suite (`npm test`).
-2. Generates `wrangler.deploy.jsonc` with custom domain routes for `ddns.<domain>` and `onboard-ddns.<domain>` across every domain in `DDNS_ZONE_MAP`.
-3. Auto-provisions the `<worker-name>-kv` namespace, syncs `CF_API_TOKEN`, and seeds `config:settings` and `zone:map` into KV.
-4. Uploads a preview Worker version and executes 5 live edge `curl` smoke tests (auth, constant-time rejection, `nohost` isolation, RFC 1918 bogon rejection, and PIN onboarding lifecycle)[cite: 1].
-
----
-
-## Local Development & Testing
-
-### Prerequisites
-- **Node.js** `>= 20` (Node 24 recommended)
-- **jq** and **curl** (for the `ddns-admin.sh` CLI helper)
-
-### Install & Run Tests
-```bash
-npm ci
-npm run typecheck
-npm test
-npm run build
-```
-
-All unit and integration tests in `test/ddns.spec.ts` run inside the real Cloudflare `workerd` runtime via `@cloudflare/vitest-plugin` using RFC 2606 (`example.com`), RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), and RFC 3849 (`2001:db8::/32`) test addresses.
-
-### Local Configuration (`config.json`)
-To manage your deployment from your local terminal without dirtying `git status`:
-```bash
-cp default-config.json config.json
-```
-
-Edit `config.json` (which is gitignored) with your real `zone_map` and push it to KV:
-```bash
-./scripts/ddns-admin.sh seed-config config.json
-```
-
----
-
-## Configuration Reference (`default-config.json` / `config.json`)
-
-| Parameter | Default | Description |
-| :--- | :--- | :--- |
-| `zone_map` | `{"example.com": "..."}` | Maps each permitted root domain (no leading dot) to its 32-char Cloudflare Zone ID. |
-| `block_list` | `["admin","root","test","hack","onboard-ddns","ddns"]` | Forbidden leftmost subdomain labels that can never be created or updated via DDNS. |
-| `allow_creation` | `true` | When `true`, creates missing `A`/`AAAA` records automatically; when `false`, only updates existing records. |
-| `default_ttl` | `60` | DNS TTL in seconds (`60` is Cloudflare's minimum non-proxied TTL; `1` = Automatic). |
-| `default_proxied` | `false` | Whether DDNS records enable Cloudflare proxy (orange cloud). Keep `false` for routers/VPNs. |
-| `allow_ipv6_auto_clear` | `true` | Automatically deletes stale `AAAA` records when a client sends an explicit empty `ipv6=` parameter. |
-| `rate_limit_max_fails` | `3` | Failed auth attempts allowed from a single IP within `rate_limit_window_sec` before lockout. |
-| `rate_limit_window_sec` | `300` | Sliding window (seconds) for counting failed authentication attempts. |
-| `rate_limit_block_sec` | `3600` | Base lockout duration (seconds) when an IP exceeds `rate_limit_max_fails`. |
-| `penalty_type` | `"logarithmic"` | `"fixed"` (always `rate_limit_block_sec`) or `"logarithmic"` (doubles on repeat lockouts up to `max_penalty_sec`). |
-| `max_penalty_sec` | `3600000` | Maximum lockout ceiling in seconds (~41.6 days). |
-| `max_zone_records` | `150` | Maximum total DNS records allowed in a zone before refusing new record creation (`0` = unlimited). |
-| `alert_webhook_url` | `""` | Optional webhook URL (`POST` JSON) triggered on IP lockouts or security events[cite: 1]. |
-
----
-
-## Managing Users & Onboarding (`scripts/ddns-admin.sh`)
+Send `GET /nic/update` over HTTPS with HTTP Basic authentication. The examples use `curl --user` so credentials are not embedded in URLs. On appliances, use separate username and password fields where available. Test the actual firmware or software client before using it in production; a client that supports only single-stack updates will preserve the other address family.
 
 ```bash
-# 1. Create a 24-hour 8-digit PIN invite (wakes up https://onboard-ddns.<domain>/)
-./scripts/ddns-admin.sh invite home-router 24
-
-# 2. Authorize an exact FQDN or wildcard suffix for the user
-./scripts/ddns-admin.sh allow-exact home-router gw.example.com
-./scripts/ddns-admin.sh allow-suffix home-router .vpn.example.com
-
-# 3. Inspect users, active invites, or recent audit logs
-./scripts/ddns-admin.sh show-user home-router
-./scripts/ddns-admin.sh list-users
-./scripts/ddns-admin.sh list-invites
-./scripts/ddns-admin.sh audit 20
-
-# 4. Revoke a hostname or suffix
-./scripts/ddns-admin.sh revoke-host home-router gw.example.com
+# Set both families. Use your own globally reachable WAN addresses.
+curl --user "$DDNS_USER:$DDNS_SECRET" 'https://ddns.example.com/nic/update?hostname=gw.example.com&ip=192.0.2.10&ipv6=2001:db8::10'
+# Legacy DynDNS2 form. A single myip value changes only its own family.
+curl --user "$DDNS_USER:$DDNS_SECRET" 'https://ddns.example.com/nic/update?hostname=gw.example.com&myip=192.0.2.10,2001:db8::10'
+# Explicitly clear AAAA, preserving A. A blank ip= explicitly clears A.
+curl --user "$DDNS_USER:$DDNS_SECRET" 'https://ddns.example.com/nic/update?hostname=gw.example.com&ipv6='
+# Detect the connecting IP via Cloudflare and update only that family.
+curl --user "$DDNS_USER:$DDNS_SECRET" 'https://ddns.example.com/nic/update?hostname=gw.example.com'
 ```
 
----
+- An omitted `ip` or `ipv6` preserves that family. A present parameter with an exactly empty value clears that family; `allow_ipv6_auto_clear=false` disables `AAAA` clearing. Both explicit fields may be cleared in the same request. `myip` and passive detection never clear records.
+- `myip` accepts one address per family, separated by a comma if both are sent. A missing or empty `myip` with no explicit fields uses passive detection. Do not mix `myip` with `ip`/`ipv6` or repeat an address parameter. An invalid field rejects the entire update with `dnserr` before any DNS changes.
+- `good [addresses]` indicates a confirmed change; `nochg [addresses]` indicates no change. The optional address list reports the values requested for update, not the full DNS state. Non-`2xx` replies include the existing DynDNS2-style error text.
+- One hostname can have at most one managed record per address family. This service refuses to modify or clear a family when that family has multiple records; fix duplicates outside the updater. For non-empty address fields, address, TTL and proxy status converge together. Cloudflare controls TTL automatically when proxying is enabled.
+- Each request's changes go to Cloudflare in one DNS batch transaction. DNS propagation and external writes are not atomic with that transaction. If the result is `911`, DNS state may be unknown (for example, if the API reply was lost); retry the same desired state after backoff or verify the records via the Cloudflare API. Avoid multiple systems independently managing the same records.
+- When zones overlap, the longest matching suffix wins. Hostname authorization remains per-user. A wrapper can still supply `CF_ZONE_ID` as a fallback when no zone matches.
 
-## Router & Client Update URL Examples
+## Deploying with GitHub Actions
 
-- **Dual-Stack Explicit (TP-Link Omada Custom DDNS / MikroTik `/tool fetch`):**
-  ```text
-  https://<username>:<secret>@[ddns.example.com/nic/update?hostname=gw.example.com&ip=](https://ddns.example.com/nic/update?hostname=gw.example.com&ip=)<ipv4>&ipv6=<ipv6>
-  ```
-- **Standard DynDNS2 Comma-Separated (`ddclient` / `inadyn` / UniFi):**
-  ```text
-  https://<username>:<secret>@[ddns.example.com/nic/update?hostname=gw.example.com&myip=](https://ddns.example.com/nic/update?hostname=gw.example.com&myip=)<ipv4>,<ipv6>
-  ```
-- **Passive Auto-Detect (Single Family via `CF-Connecting-IP`):**
-  ```text
-  https://<username>:<secret>@[ddns.example.com/nic/update?hostname=gw.example.com](https://ddns.example.com/nic/update?hostname=gw.example.com)
-  ```
+1. Provision separate **staging** and **production** Workers (distinct names), KV namespaces, D1 databases and non-overlapping Cloudflare DNS zones. Use credentials scoped to each environment's account/resources. The workflow will not discover a namespace by name or pick a default zone.
+2. Create GitHub environments named `staging` and `production`. Set `CF_ACCOUNT_ID`, `CF_API_TOKEN_DEPLOY`, and `CF_API_TOKEN` as **environment** secrets. The deployment token needs the account and zone permissions to bind the Worker routes, write its KV configuration and apply D1 migrations. The runtime token needs DNS Write access only for the configured zones. Protect the production environment with required reviewers and restrict it to `main`.
+3. Set repository variables `DDNS_STAGING_TARGET` and `DDNS_PRODUCTION_TARGET`, each with the structure below. Use actual IDs; these are illustrations. Keep the deployed Worker name and KV ID for production if upgrading an existing installation.
 
----
+```json
+{
+  "account_id": "11111111111111111111111111111111",
+  "worker": "cloudflare-ddns-service-staging",
+  "kv_id": "22222222222222222222222222222222",
+  "d1_name": "ddns-staging-onboarding",
+  "d1_id": "33333333-3333-4333-8333-333333333333",
+  "zones": { "example.net": "44444444444444444444444444444444" }
+}
+```
 
-## Importing as an NPM Package
+4. Confirm `package-lock.json` (or `npm-shrinkwrap.json`) is tracked before enabling deployment. If it is actually missing, generate one from the repository with `npm install --package-lock-only`, review it, and commit it. CI uses `npm ci` with no unpinned fallback. `NPM_TOKEN` is only needed by the optional npm publication workflow.
 
-You can also import `cloudflare-ddns-service` into an existing Cloudflare Worker or GitOps monorepo:
+Pull requests run tests and build only. A push to `main` (or a workflow dispatch on `main`) deploys and tests staging first. Smoke tests complete PIN registration and confirm live DNS creation, update, opposite-family preservation, unchanged responses and removal using temporary staging records. Production does not write settings, apply migrations, or deploy unless staging succeeds. Both deployments seed settings from `default-config.json`; put intended changes under change control, and review existing KV settings before the first promotion. Re-run staging if the custom-domain certificate has not finished provisioning by the end of the bounded smoke run.
+
+### Upgrading from the KV-only release
+
+- Apply `migrations/0001_onboarding.sql` through Wrangler on the selected D1 binding before switching traffic. The deployment workflow applies migrations automatically.
+- Existing `user:<username>` KV credentials and hostname grants still work. New credential hashes live in D1; new hostname grants are still stored in KV. Back up both stores. A rollback to code that only knows KV will not recognize new D1 accounts; plan rollback around that limitation rather than deleting D1 data.
+- Outstanding KV `invite:` entries are not migrated. Reissue them through the updated admin CLI and let old keys expire or remove them with the explicitly selected namespace. Do not issue duplicate invites for legacy usernames during cutover.
+- For wrapper projects, bind D1 as `ONBOARD_DB` alongside `KV` and set `CF_API_TOKEN` as a Worker secret. The obsolete `X-Onboard-Host` override is no longer honored; use the real onboarding hostname or configure `ONBOARD_HOST` for one exact hostname. The exported `reconcileDualStackRecords` function keeps its call shape but preserves null families. Use `reconcileDnsIntents` for an explicit `clear`.
+
+### Local development
+
+Use Node.js 24, `jq`, and `curl`. Install from the lockfile using `npm ci`; then run `npm run typecheck`, `npm test`, and `npm run build`. The checked-in `wrangler.jsonc` uses local-only placeholder IDs. For `npm run dev`, first initialize the local database with `npx wrangler d1 migrations apply ONBOARD_DB --local`. Never deploy that placeholder configuration.
+
+## Administration
+
+Select the environment and its explicit deployment config before running remote commands. Generate the JSON config using `node scripts/prepare-deploy.mjs staging` (or `production`) with both target variables set, or provide an equivalent JSON config with matching `.vars.DDNS_ENVIRONMENT`, exact account ID, and `KV`/`ONBOARD_DB` bindings. If `CLOUDFLARE_ACCOUNT_ID` is already set, it must match the file. Authenticate Wrangler for that account first.
+
+```bash
+export DDNS_ENV=staging
+export DDNS_WRANGLER_CONFIG="$PWD/wrangler.deploy.jsonc"
+bash scripts/ddns-admin.sh invite home-router 24
+# After the user registers at https://onboard-ddns.<domain>/:
+bash scripts/ddns-admin.sh allow-exact home-router gw.example.com
+bash scripts/ddns-admin.sh allow-suffix home-router .vpn.example.com
+bash scripts/ddns-admin.sh show-user home-router
+bash scripts/ddns-admin.sh list-users
+bash scripts/ddns-admin.sh list-invites
+bash scripts/ddns-admin.sh revoke-host home-router gw.example.com
+bash scripts/ddns-admin.sh audit 20
+```
+
+The invite stops working after redemption or three wrong PIN submissions. The portal's success page displays a token once. If the response is interrupted, retry from the same open browser tab with unchanged fields. API clients may include a cryptographically random 64-character lowercase hex `retryKey`; keep it private and reuse it with the same submission for up to ten minutes to recover the *same* credential. Clients that omit it can still enroll, but cannot recover a lost response. Newly registered accounts have no hostname grants. KV authorization changes can take time to propagate.
+
+## Configuration reference
+
+| Setting | Template default | Behavior |
+|---|---:|---|
+| `zone_map` | Example domains | Maps root domains to Cloudflare zone IDs. Deployments substitute the selected target's map. |
+| `block_list` | `admin`, `root`, `test`, `hack`, `onboard-ddns`, `ddns` | Protected leftmost labels, including the matching hyphenated forms. |
+| `allow_creation` | `true` | Controls creating missing records. Existing records may still be updated or explicitly cleared. |
+| `default_ttl` | `60` | Desired TTL of non-proxied records when an address is supplied, in seconds (`1` = Auto). Choose a value supported by your Cloudflare plan. |
+| `default_proxied` | `false` | Whether records are proxied. Proxied records use automatic TTL. |
+| `allow_ipv6_auto_clear` | `true` | Allows an explicit empty `ipv6=` to clear an existing `AAAA`. |
+| `max_zone_records` | `150` | Preflight limit on the projected zone record count when creating records (`0` = bypass). This check does not lock out other concurrent writers. |
+| `rate_limit_max_fails`, `rate_limit_window_sec` | `3`, `300` | Failed DDNS authentications per IP within the configured counting window; separate from invite attempts. |
+| `rate_limit_block_sec`, `penalty_type`, `max_penalty_sec` | `3600`, `logarithmic`, `3600000` | Base IP block duration, fixed or escalating penalty, and maximum duration. |
+| `alert_webhook_url` | empty | Optional JSON webhook for DDNS IP lockouts. |
+
+## Importing as an npm package
 
 ```typescript
 import { ddnsHandler } from "cloudflare-ddns-service";
-
-export default {
-  fetch: ddnsHandler,
-};
+export default { fetch: ddnsHandler };
 ```
 
-## License
-
-MIT
+License: MIT.

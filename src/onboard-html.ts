@@ -35,7 +35,7 @@ export const ONBOARD_HTML = `<!DOCTYPE html>
       <input id="password" type="password" autocomplete="new-password" />
     </div>
 
-    <button type="button" onclick="submitForm()">Activate Credentials</button>
+    <button type="button" id="submitBtn" onclick="submitForm()">Activate Credentials</button>
     <div class="err" id="errMsg"></div>
   </div>
 
@@ -49,6 +49,7 @@ export const ONBOARD_HTML = `<!DOCTYPE html>
 
   <script>
     let savedSecret = "";
+    let pending = null;
     function toggleMode() {
       const isPw = document.getElementById("mode").value === "password";
       document.getElementById("pwGroup").style.display = isPw ? "block" : "none";
@@ -62,21 +63,35 @@ export const ONBOARD_HTML = `<!DOCTYPE html>
         mode: document.getElementById("mode").value,
         password: document.getElementById("password").value
       };
-      const res = await fetch("/onboard", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        errEl.textContent = data.error || "Registration failed.";
-        return;
+      const signature = JSON.stringify(payload);
+      if (!pending || pending.signature !== signature) {
+        const bytes = crypto.getRandomValues(new Uint8Array(32));
+        pending = { signature, key: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
       }
-      savedSecret = data.secret;
-      document.getElementById("resUser").textContent = data.username;
-      document.getElementById("resSecret").textContent = savedSecret;
-      document.getElementById("formCard").style.display = "none";
-      document.getElementById("doneCard").style.display = "block";
+      const button = document.getElementById("submitBtn");
+      button.disabled = true;
+      try {
+        const res = await fetch("/onboard", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...payload, retryKey: pending.key })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          errEl.textContent = data.error || "Registration failed.";
+          return;
+        }
+        pending = null;
+        savedSecret = data.secret;
+        document.getElementById("resUser").textContent = data.username;
+        document.getElementById("resSecret").textContent = savedSecret;
+        document.getElementById("formCard").style.display = "none";
+        document.getElementById("doneCard").style.display = "block";
+      } catch {
+        errEl.textContent = "Registration response unavailable. Retry with the same fields without reloading this page.";
+      } finally {
+        button.disabled = false;
+      }
     }
     async function copySecret() {
       await navigator.clipboard.writeText(savedSecret);

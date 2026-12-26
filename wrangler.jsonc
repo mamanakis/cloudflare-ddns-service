@@ -10,7 +10,16 @@
   },
   "kv_namespaces": [
     {
-      "binding": "KV"
+      "binding": "KV",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "ONBOARD_DB",
+      "database_name": "local-ddns-onboarding",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
     }
   ]
 }

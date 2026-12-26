@@ -1,237 +1,74 @@
-name: Online CI & Cloud Edge Smoke Tests
-
+name: Test, Stage and Promote DDNS
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["main"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ddns-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   unit-and-build:
-    name: Typecheck, Workerd Suite & Build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
-          node-version: "24"
-          cache: "npm"
+          node-version: '24'
+      - name: Install pinned dependencies
+        run: |
+          [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ] || { echo 'Commit an npm lockfile before deploying.' >&2; exit 1; }
+          npm ci
+      - run: npm run typecheck && npm test && npm run build
+      - run: bash -n scripts/ddns-admin.sh && bash -n scripts/deploy-environment.sh && bash -n scripts/smoke-staging.sh
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run TypeScript typecheck
-        run: npm run typecheck
-
-      - name: Run workerd integration tests
-        run: npm test
-
-      - name: Verify package build output
-        run: npm run build
-
-  edge-smoke-test:
-    name: Deploy Edge Preview & Live Curl Smoke Test
+  staging:
     needs: unit-and-build
-    # Only run live Cloudflare API steps when secrets are available (push to main or internal PRs)
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    environment: staging
     env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN_DEPLOY }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      DDNS_STAGING_TARGET: ${{ vars.DDNS_STAGING_TARGET }}
+      DDNS_PRODUCTION_TARGET: ${{ vars.DDNS_PRODUCTION_TARGET }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
-          node-version: "24"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build deployment Wrangler config & config.json from DDNS_ZONE_MAP
+          node-version: '24'
+      - run: npm ci
+      - run: bash scripts/deploy-environment.sh staging
         env:
-          DDNS_ZONE_MAP: ${{ vars.DDNS_ZONE_MAP }}
-        run: |
-          if [ -n "$DDNS_ZONE_MAP" ]; then
-            jq --argjson zmap "$DDNS_ZONE_MAP" '.zone_map = $zmap' default-config.json > config.json
-            jq --argjson zmap "$DDNS_ZONE_MAP" '
-              ($zmap | keys_unsorted) as $d |
-              (.vars.ONBOARD_PREFIX // "onboard-ddns.") as $prefix |
-              . + {
-                routes: (
-                  ($d | map({ pattern: ("ddns." + .), custom_domain: true })) +
-                  ($d | map({ pattern: ($prefix + .), custom_domain: true }))
-                )
-              }
-            ' wrangler.jsonc > wrangler.deploy.jsonc
-          else
-            cp default-config.json config.json
-            cp wrangler.jsonc wrangler.deploy.jsonc
-          fi
-
-      - name: Ensure base Worker exists, auto-provision KV & sync runtime secret
-        run: |
-          npx wrangler deploy --config wrangler.deploy.jsonc --keep-vars
-          if [ -n "${{ secrets.CF_API_TOKEN }}" ]; then
-            printf "%s" "${{ secrets.CF_API_TOKEN }}" | npx wrangler secret put CF_API_TOKEN --config wrangler.deploy.jsonc
-          fi
-
-      - name: Upload Worker Preview Version & Extract Preview URL
-        id: preview
-        run: |
-          OUTPUT=$(npx wrangler versions upload --preview-alias "ci-${GITHUB_RUN_ID}")
-          echo "$OUTPUT"
-          PREVIEW_URL=$(echo "$OUTPUT" | grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' | tail -n 1)
-          if [ -z "$PREVIEW_URL" ]; then
-            echo "::error::Failed to extract Preview URL from Wrangler output"
-            exit 1
-          fi
-          echo "url=$PREVIEW_URL" >> "$GITHUB_OUTPUT"
-          echo "Uploaded live preview to: $PREVIEW_URL"
-
-      - name: Discover Auto-Provisioned KV Namespace ID
-        id: kv
-        run: |
-          KV_ID=$(npx wrangler kv namespace list | jq -r '.[] | select(.title == "cloudflare-ddns-service-kv" or (.title | ascii_downcase | endswith("-kv"))) | .id' | head -n 1)
-          if [ -z "$KV_ID" ]; then
-            echo "::error::Could not locate auto-provisioned KV namespace"
-            exit 1
-          fi
-          echo "id=$KV_ID" >> "$GITHUB_OUTPUT"
-
-      - name: Seed config into KV
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN_DEPLOY }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      - run: bash scripts/smoke-staging.sh
         env:
-          DDNS_ZONE_MAP: ${{ vars.DDNS_ZONE_MAP }}
-        run: |
-          if [ ! -f config.json ]; then
-            if [ -n "$DDNS_ZONE_MAP" ]; then
-              jq --argjson zmap "$DDNS_ZONE_MAP" '
-                .zone_map = $zmap |
-                .allowed_domains = ($zmap | keys)
-              ' default-config.json > config.json
-            else
-              cp default-config.json config.json
-            fi
-          fi
-          chmod +x scripts/ddns-admin.sh
-          ./scripts/ddns-admin.sh seed-config config.json
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN_DEPLOY }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
 
-      - name: Run Live Edge Curl Assertions (Auth, Protocol & Onboarding)
+  production:
+    needs: staging
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      DDNS_STAGING_TARGET: ${{ vars.DDNS_STAGING_TARGET }}
+      DDNS_PRODUCTION_TARGET: ${{ vars.DDNS_PRODUCTION_TARGET }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: bash scripts/deploy-environment.sh production
         env:
-          PREVIEW_URL: ${{ steps.preview.outputs.url }}
-          KV_ID: ${{ steps.kv.outputs.id }}
-        run: |
-          DOMAIN=$(jq -r '.zone_map | keys_unsorted[0] // "example.com"' config.json)
-          DOMAIN="${DOMAIN:-example.com}"
-          set -euo pipefail
-          TEST_USER="ci-smoke-${GITHUB_RUN_ID}"
-          INVITE_KEY="invite:${TEST_USER}"
-          USER_KEY="user:${TEST_USER}"
-
-          cleanup() {
-            echo "Cleaning up all ephemeral KV test keys (invites, users, audit logs, and runner rate-limits)..."
-            npx wrangler kv key delete "$INVITE_KEY" --namespace-id="$KV_ID" --remote >/dev/null 2>&1 || true
-            npx wrangler kv key delete "$USER_KEY" --namespace-id="$KV_ID" --remote >/dev/null 2>&1 || true
-
-            # Discover runner public IP (and any IP logged in CI audit entries) to clear ratelimit/blocked_ip keys
-            RUNNER_IP=$(curl -s --max-time 5 https://checkip.amazonaws.com | tr -d '[:space:]' || true)
-            if [ -n "$RUNNER_IP" ]; then
-              npx wrangler kv key delete "ratelimit:${RUNNER_IP}" --namespace-id="$KV_ID" --remote >/dev/null 2>&1 || true
-              npx wrangler kv key delete "blocked_ip:${RUNNER_IP}" --namespace-id="$KV_ID" --remote >/dev/null 2>&1 || true
-            fi
-
-            # Sweep audit:* keys created during this CI run and purge any associated IP rate-limit keys
-            AUDIT_KEYS=$(npx wrangler kv key list --prefix="audit:" --namespace-id="$KV_ID" --remote 2>/dev/null | jq -r '.[].name' || true)
-            for k in $AUDIT_KEYS; do
-              ENTRY=$(npx wrangler kv key get "$k" --namespace-id="$KV_ID" --remote 2>/dev/null || true)
-              if echo "$ENTRY" | jq -e --arg u "$TEST_USER" '.username == $u' >/dev/null 2>&1; then
-                LOGGED_IP=$(echo "$ENTRY" | jq -r '.ip // empty')
-                if [ -n "$LOGGED_IP" ] && [ "$LOGGED_IP" != "unknown" ]; then
-                  npx wrangler kv key delete "ratelimit:${LOGGED_IP}" --namespace-id="$KV_ID" --remote >/dev/null 2>&1 || true
-                  npx wrangler kv key delete "blocked_ip:${LOGGED_IP}" --namespace-id="$KV_ID" --remote >/dev/null 2>&1 || true
-                fi
-                npx wrangler kv key delete "$k" --namespace-id="$KV_ID" --remote >/dev/null 2>&1 || true
-              fi
-            done
-          }
-          trap cleanup EXIT
-
-          echo "--- Test 1: Unauthenticated request returns 401 badauth ---"
-          HTTP_401=$(curl -s -o /tmp/res1.txt -w "%{http_code}" "${PREVIEW_URL}/nic/update?hostname=ci.${DOMAIN}")
-          BODY_401=$(cat /tmp/res1.txt)
-          [ "$HTTP_401" = "401" ] && [ "$BODY_401" = "badauth" ] || {
-            echo "::error::Expected 401 badauth, got ${HTTP_401} (${BODY_401})"
-            exit 1
-          }
-
-          echo "--- Test 2: Invalid credentials return 403 badauth (Constant-Time Path) ---"
-          HTTP_403=$(curl -s -o /tmp/res2.txt -w "%{http_code}" -u "${TEST_USER}:wrongpass" "${PREVIEW_URL}/nic/update?hostname=ci.${DOMAIN}")
-          BODY_403=$(cat /tmp/res2.txt)
-          [ "$HTTP_403" = "403" ] && [ "$BODY_403" = "badauth" ] || {
-            echo "::error::Expected 403 badauth, got ${HTTP_403} (${BODY_403})"
-            exit 1
-          }
-
-          echo "--- Test 3: Seed temporary user and verify unauthorized host returns 403 nohost ---"
-          HASH=$(printf "cisalt12citoken123456789" | sha256sum | awk '{print $1}')
-          USER_JSON=$(jq -nc --arg id "$TEST_USER" --arg h "$HASH" --arg domain "$DOMAIN" '{
-            id: $id,
-            salt: "cisalt12",
-            secret_hash: $h,
-            allowed_exact: [("ci-allowed." + $domain)],
-            allowed_suffixes: []
-          }')
-          npx wrangler kv key put "$USER_KEY" "$USER_JSON" --namespace-id="$KV_ID" --remote
-
-          sleep 2
-          HTTP_NOHOST=$(curl -s -o /tmp/res3.txt -w "%{http_code}" -u "${TEST_USER}:citoken123456789" "${PREVIEW_URL}/nic/update?hostname=ci-forbidden.${DOMAIN}")
-          BODY_NOHOST=$(cat /tmp/res3.txt)
-          [ "$HTTP_NOHOST" = "403" ] && [ "$BODY_NOHOST" = "nohost" ] || {
-            echo "::error::Expected 403 nohost, got ${HTTP_NOHOST} (${BODY_NOHOST})"
-            exit 1
-          }
-
-          echo "--- Test 4: Verify RFC1918 / Bogon IP rejection returns 400 dnserr ---"
-          HTTP_DNSERR=$(curl -s -o /tmp/res4.txt -w "%{http_code}" -u "${TEST_USER}:citoken123456789" "${PREVIEW_URL}/nic/update?hostname=ci-allowed.${DOMAIN}&ip=192.168.1.50")
-          BODY_DNSERR=$(cat /tmp/res4.txt)
-          [ "$HTTP_DNSERR" = "400" ] && [ "$BODY_DNSERR" = "dnserr" ] || {
-            echo "::error::Expected 400 dnserr for RFC1918 IP, got ${HTTP_DNSERR} (${BODY_DNSERR})"
-            exit 1
-          }
-
-          echo "--- Test 5: Verify Onboarding Portal accepts valid PIN, burns invite, and rejects reuse ---"
-          npx wrangler kv key delete "$USER_KEY" --namespace-id="$KV_ID" --remote || true
-          npx wrangler kv key put "$INVITE_KEY" '{"pin":"99887766"}' --namespace-id="$KV_ID" --ttl=300 --remote
-          sleep 2
-
-          ONBOARD_RES=$(curl -s -w "\n%{http_code}" -X POST "${PREVIEW_URL}/onboard" \
-            -H "X-Onboard-Host: onboard-ddns.${DOMAIN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"username\":\"${TEST_USER}\",\"pin\":\"99887766\",\"mode\":\"token\"}")
-          HTTP_ONBOARD=$(echo "$ONBOARD_RES" | tail -n1)
-          ONBOARD_BODY=$(echo "$ONBOARD_RES" | sed '$d')
-          [ "$HTTP_ONBOARD" = "200" ] && echo "$ONBOARD_BODY" | jq -e '.secret | length == 16' >/dev/null || {
-            echo "::error::Expected 200 and 16-char secret from /onboard, got ${HTTP_ONBOARD} (${ONBOARD_BODY})"
-            exit 1
-          }
-
-          REUSE_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${PREVIEW_URL}/onboard" \
-            -H "X-Onboard-Host: onboard-ddns.${DOMAIN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"username\":\"${TEST_USER}\",\"pin\":\"99887766\",\"mode\":\"token\"}")
-          [ "$REUSE_CODE" = "403" ] || {
-            echo "::error::Expected 403 after invite burned, got ${REUSE_CODE}"
-            exit 1
-          }
-
-          echo "All live Cloudflare edge smoke assertions passed!"
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN_DEPLOY }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
