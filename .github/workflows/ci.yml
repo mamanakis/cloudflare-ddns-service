@@ -41,6 +41,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+      - name: Validate deployment targets
+        run: node scripts/prepare-deploy.mjs staging --check
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
       - run: npm ci
       - run: bash scripts/deploy-environment.sh staging
         env:

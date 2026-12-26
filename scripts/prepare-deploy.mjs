@@ -7,23 +7,41 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const domain = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const validId = (value, pattern) => typeof value === 'string' && pattern.test(value) && /[1-9a-f]/.test(value);
 
-function validateTarget(raw, label) {
-  if (!raw) throw new Error(`Missing ${label} target`);
-  const t = JSON.parse(raw);
+function validateTarget(raw, name) {
+  let t;
+  try {
+    t = JSON.parse(raw);
+  } catch {
+    throw new Error(`${name} must contain valid JSON. See README.md for the target template.`);
+  }
   if (!t || !validId(t.account_id, id) || !validId(t.kv_id, id) || !validId(t.d1_id, uuid) ||
       typeof t.worker !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(t.worker) ||
       typeof t.d1_name !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(t.d1_name) ||
       !t.zones || typeof t.zones !== 'object' || Array.isArray(t.zones) || !Object.keys(t.zones).length ||
       !Object.entries(t.zones).every(([name, zone]) => name.length <= 239 && domain.test(name) && validId(zone, id))) {
-    throw new Error(`Invalid ${label} target configuration`);
+    throw new Error(`Invalid ${name} configuration. See README.md for the target template.`);
   }
   return t;
 }
 
-const label = process.argv[2];
-if (label !== 'staging' && label !== 'production') throw new Error('Specify staging or production');
-const stage = validateTarget(process.env.DDNS_STAGING_TARGET, 'staging');
-const prod = validateTarget(process.env.DDNS_PRODUCTION_TARGET, 'production');
+const [label, option, ...extra] = process.argv.slice(2);
+if ((label !== 'staging' && label !== 'production') ||
+    (option !== undefined && option !== '--check') || extra.length) {
+  console.error('Usage: node scripts/prepare-deploy.mjs <staging|production> [--check]');
+  process.exit(2);
+}
+const stageVar = 'DDNS_STAGING_TARGET';
+const prodVar = 'DDNS_PRODUCTION_TARGET';
+const missing = [stageVar, prodVar].filter((name) => !process.env[name]?.trim());
+if (missing.length) {
+  const setup = process.env.GITHUB_ACTIONS === 'true'
+    ? 'Set both as GitHub repository variables under Settings > Secrets and variables > Actions > Variables.'
+    : 'Set both environment variables before running this command.';
+  console.error(`Missing deployment target JSON: ${missing.join(', ')}. ${setup} See README.md for the target template.`);
+  process.exit(1);
+}
+const stage = validateTarget(process.env[stageVar], stageVar);
+const prod = validateTarget(process.env[prodVar], prodVar);
 if (stage.worker === prod.worker || stage.kv_id === prod.kv_id || stage.d1_id === prod.d1_id ||
     (stage.account_id === prod.account_id && stage.d1_name === prod.d1_name) ||
     Object.values(stage.zones).some((zone) => Object.values(prod.zones).includes(zone)) ||
@@ -33,6 +51,10 @@ if (stage.worker === prod.worker || stage.kv_id === prod.kv_id || stage.d1_id ==
 const t = label === 'staging' ? stage : prod;
 if (process.env.CLOUDFLARE_ACCOUNT_ID && t.account_id !== process.env.CLOUDFLARE_ACCOUNT_ID) {
   throw new Error('Cloudflare account mismatch for selected deployment');
+}
+if (option === '--check') {
+  console.log(`Validated ${label} target and staging/production resource separation.`);
+  process.exit(0);
 }
 const base = JSON.parse(readFileSync(root('wrangler.jsonc'), 'utf8'));
 const settings = JSON.parse(readFileSync(root('default-config.json'), 'utf8'));

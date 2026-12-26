@@ -32,7 +32,7 @@ curl --user "$DDNS_USER:$DDNS_SECRET" 'https://ddns.example.com/nic/update?hostn
 
 1. Provision separate **staging** and **production** Workers (distinct names), KV namespaces, D1 databases and non-overlapping Cloudflare DNS zones. Use credentials scoped to each environment's account/resources. The workflow will not discover a namespace by name or pick a default zone.
 2. Create GitHub environments named `staging` and `production`. Set `CF_ACCOUNT_ID`, `CF_API_TOKEN_DEPLOY`, and `CF_API_TOKEN` as **environment** secrets. The deployment token needs the account and zone permissions to bind the Worker routes, write its KV configuration and apply D1 migrations. The runtime token needs DNS Write access only for the configured zones. Protect the production environment with required reviewers and restrict it to `main`.
-3. Set repository variables `DDNS_STAGING_TARGET` and `DDNS_PRODUCTION_TARGET`, each with the structure below. Use actual IDs; these are illustrations. Keep the deployed Worker name and KV ID for production if upgrading an existing installation.
+3. In the repository, go to **Settings > Secrets and variables > Actions > Variables** and add two **repository variables**: `DDNS_STAGING_TARGET` and `DDNS_PRODUCTION_TARGET`. Paste one JSON object into each, using the structure below and the actual Cloudflare resource IDs. Keep API tokens in the environment secrets from step 2; do not include them in either JSON object. Keep the deployed Worker name and KV ID for production if upgrading an existing installation.
 
 ```json
 {
@@ -44,6 +44,8 @@ curl --user "$DDNS_USER:$DDNS_SECRET" 'https://ddns.example.com/nic/update?hostn
   "zones": { "example.net": "44444444444444444444444444444444" }
 }
 ```
+
+Both target objects must be available to the staging job so it can reject shared resources and overlapping DNS zones before deploying. If **Validate deployment targets** reports a missing variable, check the repository's **Variables** tab rather than **Secrets** or the individual environment settings. To check targets locally without generating files or contacting Cloudflare, set both variables in your shell and run `node scripts/prepare-deploy.mjs staging --check`.
 
 4. Confirm `package-lock.json` (or `npm-shrinkwrap.json`) is tracked before enabling deployment. If it is actually missing, generate one from the repository with `npm install --package-lock-only`, review it, and commit it. CI uses `npm ci` with no unpinned fallback. `NPM_TOKEN` is only needed by the optional npm publication workflow.
 
